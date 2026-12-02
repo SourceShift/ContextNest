@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-02
+
 ### Added
 
 - **Resident-memory ceiling** (`CONTEXTNEST_MAX_RSS_MB`, default half of
@@ -63,6 +65,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checkpoint without embedding`, making a slow boot indistinguishable from a
   hang. It now logs basin load, a throttled fragment-progress line
   (`scanned`/`kept`/`elapsed_s`), and reader completion.
+- **The crate is publishable.** `cargo package` shipped 4,022 files because
+  the `include` globs were unanchored: Cargo reads them as gitignore patterns,
+  so a bare `LICENSE` or `README.md` matched at any depth and dragged in
+  `.mini-ork/.venv`, `mcp/contextnest-mcp/node_modules` and `web/node_modules`.
+  Every pattern is now anchored to the package root (`/LICENSE`); the crate
+  is 225 files. First release on crates.io.
+- **`Cargo.toml` tracks the release tags.** The version had stayed at `0.1.0`
+  through v0.1.1–v0.2.1, so `contextnest --version` and the crates.io listing
+  would have disagreed with git. The `homepage` URL (`contextnest.dev`) is
+  dropped because it does not resolve. The declared `rust-version` is raised
+  from 1.80 to 1.90, the floor the locked `tree-sitter-language` 0.1.8 already
+  imposed on every build.
 
 ## [0.2.1] — 2026-09-30
 

@@ -1,32 +1,36 @@
 [package]
 name = "contextnest"
-version = "0.1.0"
+version = "0.2.2"
 edition = "2021"
 authors = ["Amir Khakshour <https://github.com/amirkhakshour>"]
 description = "Continual-learning memory substrate for LLM agents — neural-field attractor consolidation"
 license = "MIT"
 repository = "https://github.com/SourceShift/ContextNest"
-rust-version = "1.80"
+rust-version = "1.90"
 keywords = ["llm", "agents", "memory", "context", "neural-field"]
 categories = ["data-structures", "science"]
-homepage = "https://contextnest.dev"
 documentation = "https://docs.rs/contextnest"
 readme = "README.md"
 
 # Whitelist what ships in the published crate. Anything outside this list
 # is excluded — keeps the crate size focused on what downstream users
 # actually consume.
+#
+# Every pattern is anchored with a leading `/`. Cargo reads these as
+# gitignore globs, so a bare `LICENSE` or `README.md` matches at any depth
+# and drags in `.mini-ork/.venv`, `mcp/*/node_modules` and `web/node_modules`
+# (measured: 4,022 files before anchoring, 225 after).
 include = [
-    "src/**/*",
-    "tests/**/*",
-    "examples/**/*",
-    "build.rs",
-    "Cargo.toml",
-    "README.md",
-    "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    "LICENSE",
+    "/src/**/*",
+    "/tests/**/*",
+    "/examples/**/*",
+    "/build.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+    "/LICENSE",
 ]
 
 [[bin]]
