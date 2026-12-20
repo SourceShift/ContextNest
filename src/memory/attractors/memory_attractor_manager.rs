@@ -810,10 +810,31 @@ impl MemoryAttractorManager {
     /// fragment clone — see `FragmentStore::score_batch`, which is what the
     /// retrieve hot path wants in place of one [`Self::get_fragment`] per
     /// candidate.
-    pub async fn score_candidates(&self, ids: &[String], query: &[f32]) -> Vec<CandidateScore> {
-        let store_arc = self.reconstruction_protocol.fragment_store();
-        let store = store_arc.read().await;
-        store.score_batch(ids, query)
+    ///
+    /// The scan runs on the blocking pool, never on the calling task. A global
+    /// query reads every arena row (~2 GB at 527k × 1024-d), and the arena is a
+    /// file mapping, so under memory pressure one pass is page-fault bound and
+    /// can take minutes. Run inline, two such scans pinned two of the four
+    /// runtime workers, nothing polled the I/O driver, and the listener stopped
+    /// accepting: backlog 128/128 and every connect timing out (2026-12-20).
+    ///
+    /// It deliberately takes no `services::compute` permit. That budget gates
+    /// hook ingest and checkpoint writes, which must not queue behind a scan.
+    /// The ids and query are shared, not borrowed, because the blocking task
+    /// outlives this future if the caller is dropped mid-scan.
+    pub async fn score_candidates(
+        &self,
+        ids: Arc<[String]>,
+        query: Arc<[f32]>,
+    ) -> Vec<CandidateScore> {
+        let store = self
+            .reconstruction_protocol
+            .fragment_store()
+            .read_owned()
+            .await;
+        tokio::task::spawn_blocking(move || store.score_batch(&ids, &query))
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
     }
 
     /// Membership of the basin containing `fragment_id`, if any.
@@ -1183,6 +1204,53 @@ pub struct SystemHealthStatus {
 mod tests {
     use super::*;
     use crate::memory::attractors::MemoryAttractorConfig;
+
+    /// The retrieve scan must leave the awaiting task free. `heartbeat` only
+    /// counts polls that land between the scan starting and finishing; an
+    /// inline scan finishes inside a single poll, so it counts zero no matter
+    /// how large the store is. Not a timing test.
+    #[tokio::test]
+    async fn score_candidates_does_not_block_the_calling_task() {
+        let manager = MemoryAttractorManager::new(MemoryAttractorConfig::default());
+        let fragments: Vec<MemoryFragment> = (0..2_000)
+            .map(|i| MemoryFragment {
+                id: format!("f{i}"),
+                content: vec![(i % 7) as f32 + 1.0; 64],
+                importance: 0.5,
+                created_at: Utc::now(),
+                last_accessed: Utc::now(),
+                attractor_basin_id: None,
+                connections: std::collections::HashSet::new(),
+                confidence: 0.9,
+            })
+            .collect();
+        manager.restore_fragments(fragments).await;
+        let ids: Arc<[String]> = (0..2_000).map(|i| format!("f{i}")).collect();
+        let query: Arc<[f32]> = vec![1.0; 64].into();
+
+        let started = std::cell::Cell::new(false);
+        let done = std::cell::Cell::new(false);
+        let beats = std::cell::Cell::new(0usize);
+        let scan = async {
+            started.set(true);
+            let scored = manager.score_candidates(ids.clone(), query).await;
+            done.set(true);
+            scored
+        };
+        let heartbeat = async {
+            while !done.get() {
+                if started.get() {
+                    beats.set(beats.get() + 1);
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (scored, ()) = tokio::join!(scan, heartbeat);
+
+        assert_eq!(scored.len(), ids.len());
+        assert!(scored.iter().all(|s| s.canonical));
+        assert!(beats.get() > 0, "the scan ran inline on the calling task");
+    }
 
     #[tokio::test]
     async fn test_memory_attractor_manager() {
