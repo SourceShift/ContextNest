@@ -41,6 +41,7 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::memory::attractors::memory_attractor_manager::{
     MemoryProcessingRequest, ProcessingOptions, ProcessingPriority,
@@ -937,7 +938,9 @@ pub async fn retrieve(
     // once, and clones neither the embedding nor the connection set — see
     // `MemoryAttractorManager::score_candidates`. It holds *no*
     // `fragment_texts` lock, so concurrent `store`/`update` writers still
-    // progress on the text sidecar (Phase-H review finding 2.2).
+    // progress on the text sidecar (Phase-H review finding 2.2). The scan
+    // itself runs on the blocking pool: inline, a slow scan starved the
+    // runtime and the listener stopped accepting connections.
     //
     // Sidecar fallback: after a sidecars-only WAL replay (the default startup
     // mode) the canonical attractor store is empty even though `session_index`
@@ -948,9 +951,10 @@ pub async fn retrieve(
     // store cannot produce come back `canonical: false` and are rebuilt from
     // the sidecars below, at similarity 0.0 (no embedding to compare), so they
     // sort behind every genuinely scored hit.
+    let candidate_ids: Arc<[String]> = candidate_ids.into();
     let scored_candidates = services
         .attractor_manager
-        .score_candidates(&candidate_ids, &query_embedding)
+        .score_candidates(candidate_ids.clone(), Arc::from(query_embedding.as_slice()))
         .await;
 
     // Apply the ranking factors *before* choosing what to materialize. Every
