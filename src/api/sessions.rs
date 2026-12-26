@@ -21,7 +21,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::api::inbox::is_inbox_eligible;
-use crate::services::{ContextNestServices, SessionIntentEntry};
+use crate::services::ContextNestServices;
 
 pub(crate) const TRAJECTORY_KINDS: &[&str] = &[
     "read_context",
@@ -2885,35 +2885,22 @@ pub async fn find_sessions(
 // =============================================================================
 // `GET /api/v1/sessions/by-intent?q=<text>&domain=<optional>&top_k=<10>`
 //
-// Option C from the three-part retrieve-architecture upgrade. Where
-// `/retrieve` ranks fragments by token-level semantic similarity, this
-// endpoint ranks **sessions** by *intent-text* similarity — the
-// "what was this session ABOUT" projection (domain + topics + goal +
-// current_state). Closes the gap that motivated this work: queries
-// like "which session was about chapter-summary lenses?" need to
-// match against session intent, not fragment-level token overlap, to
-// avoid drowning in terminology-coincident noise.
+// Where `/retrieve` ranks fragments, this endpoint ranks **sessions** by what
+// they were about: each session scores as its best-matching goal or title
+// (`FIND_INDEXED_KINDS`), using the vectors consolidation already stored.
 //
-// Mechanics:
+// Cost contract: one request makes at most ONE provider call, for the query
+// itself. A session whose vectors are not ready is counted in `unindexed`,
+// never embedded here. An earlier version embedded one text per session on
+// demand; at ~11k sessions no caller waited long enough for it to finish, and
+// every attempt was paid for again.
 //
-// 1. For every active session, build an intent string by concatenating
-//    its summary fields (domain · topics · goal · current_state).
-// 2. Hash the intent string. If the cache (`services
-//    .session_intent_embeddings`) has a matching hash for this
-//    session_id, reuse the stored embedding. Otherwise call the
-//    EmbeddingService and store the result for next time.
-// 3. Embed the query string (once per call).
-// 4. Compute cosine similarity between query embedding and each
-//    session's intent embedding. Apply optional `domain` filter.
-// 5. Sort descending, truncate to `top_k`, return.
-//
-// Cost: first call after restart is O(N_sessions) embedder calls
-// (bounded by the embedder's concurrency; typically a few hundred ms
-// total). Subsequent calls are 1 embedder call (the query) + O(N)
-// cosine sims (~microseconds). The cache invalidates per-session
-// when the intent-text hash drifts (new goal_phase fragment, topics
-// changed).
+// Unlike `/sessions/find` there is no recency window or candidate cap, so an
+// old session stays findable.
 // =============================================================================
+
+/// How long to wait for the query's embedding before answering 503.
+const BY_INTENT_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Query params for `GET /api/v1/sessions/by-intent`.
 #[derive(Debug, Deserialize)]
@@ -2921,9 +2908,9 @@ pub struct SessionsByIntentQuery {
     /// Natural-language query to match against session intent.
     /// E.g. "summarization of chapters from different lenses".
     pub q: String,
-    /// Optional domain filter — only return sessions whose summary
-    /// `domain` field matches (e.g. "research", "backend", "docs").
-    /// Case-insensitive substring match.
+    /// Optional domain filter — only return sessions whose latest
+    /// `domain` contains this text (e.g. "research", "backend", "docs").
+    /// Case-insensitive.
     #[serde(default)]
     pub domain: Option<String>,
     /// Max sessions to return. Default 10.
@@ -2935,363 +2922,192 @@ pub struct SessionsByIntentQuery {
 #[derive(Debug, Serialize)]
 pub struct SessionIntentHit {
     pub session_id: String,
-    /// Cosine similarity between the query embedding and this
-    /// session's intent embedding. `[0.0, 1.0]` for unit-normalised
-    /// embeddings; the embedder used may not normalize, so values
-    /// can exceed 1.0 — sort order is what matters.
+    /// Cosine similarity between the query and the session's
+    /// best-matching goal or title.
     pub score: f32,
-    /// The actual intent text the substrate embedded for this
-    /// session. Returned so callers can render "we ranked this
-    /// session because its intent reads X" without a second fetch.
+    /// The goal or title that produced `score`.
     pub intent_text: String,
-    /// Session's `domain` field if available — useful for client-
-    /// side filtering or display.
+    /// The session's latest `domain`, if it has one.
     pub domain: Option<String>,
 }
 
+/// The three counts cover every session that passed the domain filter and has
+/// any goal, title, domain or state record, so a caller can tell "no match"
+/// from "not searchable yet".
 #[derive(Debug, Serialize)]
 pub struct SessionsByIntentResponse {
     pub query: String,
     /// Echo of the resolved domain filter (None when unset).
     pub domain_filter: Option<String>,
-    /// Number of sessions whose intent text was non-empty and
-    /// considered for ranking. Hint to the caller about coverage —
-    /// if this is unexpectedly low, the substrate likely hasn't
-    /// ingested enough goal/state fragments to support intent search.
+    /// Sessions ranked: at least one goal or title has a stored vector.
     pub considered: usize,
+    /// Sessions with a goal or title but no stored vector yet.
+    pub unindexed: usize,
+    /// Sessions with only a domain or state, which are not ranked.
+    pub without_goal: usize,
     pub hits: Vec<SessionIntentHit>,
 }
 
-/// Build the intent text for a single session by aggregating its
-/// `domain`/`topics`/`goal`/`current_state` fragments. Returns
-/// `(intent_text, domain)` where `intent_text` may be empty if the
-/// session has none of these structured fields — empty intents are
-/// dropped from the ranking by the caller.
-async fn compute_intent_text(
-    services: &ContextNestServices,
-    session_id: &str,
-) -> (String, Option<String>) {
-    let metadata = services.fragment_metadata.read().await;
-    let texts = services.fragment_texts.read().await;
-    let frag_ids = services.session_index.list_active(session_id).await;
+type ByIntentError = (StatusCode, Json<Value>);
 
-    let mut domain_text: Option<String> = None;
-    let mut domain_ts: Option<String> = None;
-    let mut topics: Vec<String> = Vec::new();
-    let mut goals: Vec<(String, String)> = Vec::new();
-    let mut states: Vec<(String, String)> = Vec::new();
-
-    for fid in &frag_ids {
-        let Some(meta) = metadata.get(fid) else {
-            continue;
-        };
-        let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let ts = meta
-            .get("ts")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        match kind {
-            "domain" => {
-                if let Some(t) = texts.get(fid) {
-                    if !t.is_empty() {
-                        let take = match (&domain_ts, &ts) {
-                            (None, _) => true,
-                            (Some(_), None) => false,
-                            (Some(prev), Some(cur)) => cur > prev,
-                        };
-                        if take {
-                            domain_text = Some(t.clone());
-                            domain_ts = ts.clone();
-                            topics = meta
-                                .get("topics")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                        }
-                    }
-                }
-            }
-            "goal_phase" => {
-                if let (Some(t), Some(ts_str)) = (texts.get(fid), &ts) {
-                    if !t.is_empty() {
-                        goals.push((ts_str.clone(), t.clone()));
-                    }
-                }
-            }
-            "state" => {
-                if let (Some(t), Some(ts_str)) = (texts.get(fid), &ts) {
-                    if !t.is_empty() {
-                        states.push((ts_str.clone(), t.clone()));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    goals.sort_by(|a, b| b.0.cmp(&a.0));
-    states.sort_by(|a, b| b.0.cmp(&a.0));
-    let goal = goals.into_iter().next().map(|(_, t)| t);
-    let current_state = states.into_iter().next().map(|(_, t)| t);
-
-    // Concatenate the four fields into one intent string. The order
-    // matches operator priority — domain first (highest-level), then
-    // topic vocabulary, then the latest goal, then state.
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(d) = &domain_text {
-        parts.push(format!("domain: {d}"));
-    }
-    if !topics.is_empty() {
-        parts.push(format!("topics: {}", topics.join(", ")));
-    }
-    if let Some(g) = goal {
-        parts.push(format!("goal: {g}"));
-    }
-    if let Some(s) = current_state {
-        parts.push(format!("state: {s}"));
-    }
-    (parts.join(" · "), domain_text)
-}
-
-/// FNV-1a 64 hash — cheap, stable across processes, sufficient for
-/// "did the intent text change?" cache invalidation. No
-/// cryptographic-quality required; just collision-resistant enough
-/// that two different intent strings don't accidentally share a
-/// hash.
-fn fnv1a_64(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Cosine similarity between two equal-length vectors. Returns 0.0
-/// for length mismatch or either-zero magnitude. Same shape as the
-/// llm_cache's cosine helper, but locally scoped to avoid a public
-/// dependency.
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let mut dot = 0.0f32;
-    let mut ma = 0.0f32;
-    let mut mb = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        ma += x * x;
-        mb += y * y;
-    }
-    let ma = ma.sqrt();
-    let mb = mb.sqrt();
-    if ma == 0.0 || mb == 0.0 {
-        0.0
-    } else {
-        dot / (ma * mb)
-    }
-}
-
-/// Default concurrency for the by-intent cold-call embed fan-out.
-/// 16-way concurrency is a deliberate compromise:
-/// - DeepInfra's default rate-limit headroom comfortably absorbs 16
-///   parallel requests for a 0.6B-param Qwen3 embed; sustained higher
-///   concurrency starts surfacing 429s at the busy end of the day.
-/// - Empirically, on a 2,377-session substrate the cold call drops
-///   from ~180s (sequential) to ~5s at 16-way, with diminishing
-///   returns past ~32-way (network jitter dominates at that point).
-/// - The dominant cost is the upstream HTTP round-trip, not CPU on
-///   our side — Tokio's `buffer_unordered` overhead is negligible at
-///   this scale.
-///
-/// Override via `CONTEXTNEST_BY_INTENT_CONCURRENCY` env var. Set to
-/// `1` to recover the pre-PR sequential behaviour for debugging.
-const DEFAULT_BY_INTENT_CONCURRENCY: usize = 16;
-
-fn by_intent_concurrency() -> usize {
-    std::env::var("CONTEXTNEST_BY_INTENT_CONCURRENCY")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0 && n <= 256)
-        .unwrap_or(DEFAULT_BY_INTENT_CONCURRENCY)
+fn by_intent_error(status: StatusCode, message: &str) -> ByIntentError {
+    (status, Json(serde_json::json!({ "error": message })))
 }
 
 pub async fn sessions_by_intent(
     State(services): State<ContextNestServices>,
     Query(params): Query<SessionsByIntentQuery>,
-) -> Result<Json<SessionsByIntentResponse>, StatusCode> {
+) -> Result<Json<SessionsByIntentResponse>, ByIntentError> {
     let q = params.q.trim();
     if q.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(by_intent_error(StatusCode::BAD_REQUEST, "q is empty"));
     }
     let top_k = params.top_k.unwrap_or(10).clamp(1, 100);
 
-    // Embed the query first — fails fast if the embedder is down,
-    // avoiding wasted work on the per-session loop below.
-    let query_embedding = services
-        .embedding
-        .generate_embedding(q)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // The only provider call in this handler. Keep it out of any loop.
+    let embedded = tokio::time::timeout(
+        BY_INTENT_QUERY_TIMEOUT,
+        services.embedding.generate_embedding(q),
+    )
+    .await;
+    let query_embedding = match embedded {
+        Ok(Ok(vector)) => vector,
+        Ok(Err(e)) => {
+            warn!(error = ?e, "by-intent: embedding provider failed");
+            return Err(by_intent_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "embedding provider unavailable; the query could not be embedded",
+            ));
+        }
+        Err(_) => {
+            warn!("by-intent: embedding provider timed out");
+            return Err(by_intent_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "embedding provider did not answer in time",
+            ));
+        }
+    };
 
-    // Iterate every active session. session_index's
-    // active_fragments_session_map is the canonical "all sessions"
-    // enumeration; deduping by inserting session_ids into a set.
-    let frag_to_sess = services.session_index.active_fragments_session_map().await;
-    let mut session_ids: Vec<String> = frag_to_sess.into_values().collect();
-    session_ids.sort();
-    session_ids.dedup();
-
-    // ─────────────────────────────────────────────────────────────
-    // Phase 1: compute intent text + cache lookup for ALL sessions.
-    // This is cheap (in-memory map walks) so sequential is fine.
-    // Partition into:
-    //   - `precomputed`: cache-hit entries we already have embeddings for
-    //   - `pending`:     sessions needing a fresh embed (cache miss or
-    //                    stale hash)
-    // ─────────────────────────────────────────────────────────────
-    struct PrecomputedEntry {
-        sid: String,
-        intent_text: String,
-        domain: Option<String>,
-        embedding: Vec<f32>,
+    #[derive(Default)]
+    struct Candidate {
+        /// Goal and title fragment ids.
+        intents: Vec<String>,
+        /// Latest domain record as `(ts, fragment id)`.
+        domain: Option<(String, String)>,
     }
-    struct PendingEmbed {
-        sid: String,
-        intent_text: String,
-        domain: Option<String>,
-        hash: u64,
-    }
-    let mut precomputed: Vec<PrecomputedEntry> = Vec::new();
-    let mut pending: Vec<PendingEmbed> = Vec::new();
-
+    let owners = services.session_index.active_fragments_session_map().await;
+    let mut sessions: std::collections::HashMap<&str, Candidate> = std::collections::HashMap::new();
     {
-        // Hold the read lock only for the partition pass; release
-        // before Phase 2 (concurrent embed) so cache reads from
-        // sibling requests aren't blocked while embeds are in flight.
-        let cache = services.session_intent_embeddings.read().await;
-        for sid in &session_ids {
-            let (intent_text, domain) = compute_intent_text(&services, sid).await;
-            if intent_text.is_empty() {
-                // No structured intent fields — skip. The session may
-                // still be retrievable via the fragment-level /retrieve
-                // endpoint; by-intent just doesn't have a signal to
-                // rank on. This is the dominant cause of "low
-                // considered" counts on a fresh substrate.
+        let metadata = services.fragment_metadata.read().await;
+        for (id, meta) in metadata.iter() {
+            let kind = meta.get("kind").and_then(Value::as_str).unwrap_or("");
+            let is_intent = FIND_INDEXED_KINDS.contains(&kind);
+            if !is_intent && kind != "domain" && kind != "state" {
                 continue;
             }
-            let hash = fnv1a_64(&intent_text);
-            match cache.get(sid) {
-                Some(e) if e.text_hash == hash => {
-                    precomputed.push(PrecomputedEntry {
-                        sid: sid.clone(),
-                        intent_text: e.intent_text.clone(),
-                        domain: e.domain.clone(),
-                        embedding: e.embedding.clone(),
-                    });
-                }
-                _ => {
-                    pending.push(PendingEmbed {
-                        sid: sid.clone(),
-                        intent_text,
-                        domain,
-                        hash,
-                    });
+            // Absent from the active map means soft-deleted.
+            let Some(session) = owners.get(id) else {
+                continue;
+            };
+            let candidate = sessions.entry(session).or_default();
+            if is_intent {
+                candidate.intents.push(id.clone());
+            } else if kind == "domain" {
+                let ts = meta.get("ts").and_then(Value::as_str).unwrap_or("");
+                let record = (ts.to_string(), id.clone());
+                if candidate.domain.as_ref().map_or(true, |d| *d < record) {
+                    candidate.domain = Some(record);
                 }
             }
         }
     }
-    let considered: usize = precomputed.len() + pending.len();
 
-    // ─────────────────────────────────────────────────────────────
-    // Phase 2: concurrent embed fan-out for cache misses.
-    // `futures::stream::buffer_unordered(N)` runs up to N futures in
-    // flight at a time and yields them as they complete. We don't
-    // care about completion order here — the result vec is rebuilt
-    // and re-sorted by score downstream.
-    //
-    // Errors per-session are swallowed (embed hiccup -> session
-    // skipped) rather than failing the whole query, matching the
-    // pre-fanout sequential semantics.
-    // ─────────────────────────────────────────────────────────────
-    use futures::stream::{self, StreamExt};
-    let concurrency = by_intent_concurrency();
-    let embedding_svc = services.embedding.clone();
-    let newly_embedded: Vec<PrecomputedEntry> = stream::iter(pending)
-        .map(|p| {
-            let svc = embedding_svc.clone();
-            async move {
-                let emb = svc.generate_embedding(&p.intent_text).await.ok()?;
-                Some(PrecomputedEntry {
-                    sid: p.sid,
-                    intent_text: p.intent_text,
-                    domain: p.domain,
-                    embedding: emb,
-                })
+    // One sidecar lock at a time: other handlers take these two in the
+    // opposite order.
+    let wanted_domain = params.domain.as_deref().map(str::to_lowercase);
+    let mut domains: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    {
+        let texts = services.fragment_texts.read().await;
+        sessions.retain(|session, candidate| {
+            let domain = candidate.domain.as_ref().and_then(|(_, id)| texts.get(id));
+            if let Some(domain) = domain {
+                domains.insert(session, domain.clone());
             }
-        })
-        .buffer_unordered(concurrency)
-        .filter_map(|opt| async move { opt })
-        .collect()
-        .await;
-
-    // Phase 2.5: write all newly-embedded entries back to the cache
-    // in a single write-lock acquire (one critical section instead
-    // of N) so the next query gets steady-state hits.
-    if !newly_embedded.is_empty() {
-        let mut cache = services.session_intent_embeddings.write().await;
-        for e in &newly_embedded {
-            cache.insert(
-                e.sid.clone(),
-                SessionIntentEntry {
-                    text_hash: fnv1a_64(&e.intent_text),
-                    intent_text: e.intent_text.clone(),
-                    embedding: e.embedding.clone(),
-                    domain: e.domain.clone(),
-                },
-            );
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // Phase 3: score every session (cache-hit + newly-embedded),
-    // apply domain filter, collect into hits.
-    // ─────────────────────────────────────────────────────────────
-    let mut hits: Vec<SessionIntentHit> = Vec::with_capacity(considered);
-    for entry in precomputed.into_iter().chain(newly_embedded.into_iter()) {
-        // Optional domain filter (case-insensitive substring).
-        if let Some(want) = params.domain.as_deref() {
-            let want_lc = want.to_ascii_lowercase();
-            let got = entry.domain.as_deref().unwrap_or("").to_ascii_lowercase();
-            if !got.contains(&want_lc) {
-                continue;
-            }
-        }
-        let score = cosine(&query_embedding, &entry.embedding);
-        hits.push(SessionIntentHit {
-            session_id: entry.sid,
-            score,
-            intent_text: entry.intent_text,
-            domain: entry.domain,
+            wanted_domain.as_ref().map_or(true, |want| {
+                domain
+                    .map(|d| d.to_lowercase())
+                    .unwrap_or_default()
+                    .contains(want)
+            })
         });
     }
 
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    hits.truncate(top_k);
+    let mut without_goal = 0;
+    let mut ids: Vec<String> = Vec::new();
+    let mut id_sessions: Vec<&str> = Vec::new();
+    for (session, candidate) in &sessions {
+        if candidate.intents.is_empty() {
+            without_goal += 1;
+        }
+        for id in &candidate.intents {
+            ids.push(id.clone());
+            id_sessions.push(session);
+        }
+    }
+
+    // `.into()` accepts both the borrowed signature on main and the shared one
+    // (`Arc<[_]>`, scan on the blocking pool) from PR #245.
+    #[allow(clippy::useless_conversion)]
+    let scores = services
+        .attractor_manager
+        .score_candidates((&ids[..]).into(), (&query_embedding[..]).into())
+        .await;
+
+    let mut best: std::collections::HashMap<&str, (f32, &str)> = std::collections::HashMap::new();
+    for ((id, session), score) in ids.iter().zip(&id_sessions).zip(&scores) {
+        if !score.canonical {
+            continue;
+        }
+        let candidate = (score.similarity, id.as_str());
+        let entry = best.entry(session).or_insert(candidate);
+        // The id breaks ties, so repeated queries answer identically.
+        if candidate
+            .0
+            .total_cmp(&entry.0)
+            .then(entry.1.cmp(candidate.1))
+            .is_gt()
+        {
+            *entry = candidate;
+        }
+    }
+    let considered = best.len();
+    let unindexed = sessions.len() - without_goal - considered;
+
+    let mut ranked: Vec<(&str, f32, &str)> = best
+        .into_iter()
+        .map(|(session, (score, id))| (session, score, id))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+    ranked.truncate(top_k);
+
+    let texts = services.fragment_texts.read().await;
+    let hits = ranked
+        .into_iter()
+        .map(|(session, score, id)| SessionIntentHit {
+            session_id: session.to_string(),
+            score,
+            intent_text: texts.get(id).cloned().unwrap_or_default(),
+            domain: domains.get(session).cloned(),
+        })
+        .collect();
+    drop(texts);
 
     Ok(Json(SessionsByIntentResponse {
         query: q.to_string(),
         domain_filter: params.domain,
         considered,
+        unindexed,
+        without_goal,
         hits,
     }))
 }
