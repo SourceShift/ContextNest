@@ -1307,6 +1307,7 @@ async fn serve(bind_override: Option<String>) -> Result<(), Box<dyn std::error::
         });
     }
 
+    let connector_services = services.clone();
     let app = create_app(services).await?;
 
     tracing::info!("Configured API endpoints:");
@@ -1325,6 +1326,7 @@ async fn serve(bind_override: Option<String>) -> Result<(), Box<dyn std::error::
 
     let listener = tokio::net::TcpListener::bind(&bind_address).await?;
     tracing::info!("ContextNest server listening on {}", bind_address);
+    contextnest::api::connector::spawn(connector_services);
 
     axum::serve(listener, app).await?;
     Ok(())

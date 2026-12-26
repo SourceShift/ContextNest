@@ -289,11 +289,14 @@ pub async fn ingest_session_file_with_embedder<S: Sink + ?Sized>(
     } else {
         metadata.session_uuid.as_deref().unwrap_or("unknown")
     };
-    let project_cwd = if !session.project_cwd.is_empty() {
-        session.project_cwd.as_str()
-    } else {
-        metadata.cwd.as_deref().unwrap_or("")
-    };
+    // The transcript states the folder exactly. The directory name is a lossy
+    // encoding of it (`app-secret` comes back as `app/secret`), and the
+    // read-only connector decides access by this value.
+    let project_cwd = metadata
+        .cwd
+        .as_deref()
+        .filter(|cwd| !cwd.is_empty())
+        .unwrap_or(&session.project_cwd);
 
     let mut records = extract_memories(&events, session_uuid, project_cwd);
     if let Some(emb) = embedder {

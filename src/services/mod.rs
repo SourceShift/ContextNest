@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub mod checkpoint;
 pub mod compute;
+pub mod connector;
 pub mod consolidation;
 pub mod content_density;
 pub mod context;

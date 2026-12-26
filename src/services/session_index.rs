@@ -240,6 +240,24 @@ impl SessionIndex {
         map
     }
 
+    /// The session each fragment is active in, positionally. `None` for unknown
+    /// and soft-deleted fragments.
+    ///
+    /// Takes blocking locks, so it must run on a blocking thread. Unlike
+    /// [`Self::active_fragments_session_map`] it copies nothing for fragments
+    /// the caller did not ask about.
+    pub fn active_owners_blocking(&self, ids: &[String]) -> Vec<Option<String>> {
+        // Same order as `add`, which takes both for writing.
+        let active = self.active.blocking_read();
+        let reverse = self.reverse.blocking_read();
+        ids.iter()
+            .map(|id| {
+                let session = reverse.get(id)?;
+                active.get(session)?.contains(id).then(|| session.clone())
+            })
+            .collect()
+    }
+
     /// Every active fragment id, under a single read lock.
     ///
     /// The id-only counterpart to [`Self::active_fragments_session_map`]:

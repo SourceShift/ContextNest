@@ -12,6 +12,7 @@ pub use crate::services::HealthStatus;
 
 pub mod agent_outcome;
 pub mod cc_hooks;
+pub mod connector;
 pub mod coord;
 pub mod coord_footprints;
 pub mod coord_overlaps;
