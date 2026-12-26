@@ -64,6 +64,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hang. It now logs basin load, a throttled fragment-progress line
   (`scanned`/`kept`/`elapsed_s`), and reader completion.
 
+### Changed
+
+- **`GET /api/v1/sessions/by-intent` makes at most one embedding-provider
+  call per request.** It ranks sessions by their stored goal and title
+  vectors instead of embedding one text per session on demand, which never
+  finished on a large substrate and could cost thousands of paid calls per
+  query. Rankings change: a session now matches on any of its goals, and
+  `state` and `topics` no longer count. The response adds `unindexed` and
+  `without_goal`. A failing or silent provider returns 503 with an `error`
+  message within 10 s. `CONTEXTNEST_BY_INTENT_CONCURRENCY` is removed.
+
 ## [0.2.1] — 2026-09-30
 
 ### Added
