@@ -704,7 +704,7 @@ fn ensure_digest_seq_column(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Idempotent migration for the `intents.samples` column (Concord
-/// P3b). Same shape as `ensure_digest_seq_column`: a fresh DB builds
+/// P3b), and for `intents.cwd` after it. Same shape as `ensure_digest_seq_column`: a fresh DB builds
 /// the column via SCHEMA, an upgraded DB gets it from `ALTER TABLE …
 /// ADD COLUMN`, and a second `open()` is a no-op. `NOT NULL DEFAULT
 /// 1` is legal for `ALTER TABLE ADD COLUMN` in SQLite, so pre-P3b
@@ -721,18 +721,8 @@ fn ensure_intents_samples_column(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
-    Ok(())
-}
-
-/// Idempotent migration for `intents.cwd`, in the same shape. Rows written
-/// before it keep NULL until their text is replaced.
-fn ensure_intents_cwd_column(conn: &Connection) -> rusqlite::Result<()> {
-    let known: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('intents') WHERE name = 'cwd')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !known {
+    // Rows written before this column keep NULL until their text is replaced.
+    if !cols.iter().any(|c| c == "cwd") {
         conn.execute("ALTER TABLE intents ADD COLUMN cwd TEXT", [])?;
     }
     Ok(())
@@ -996,7 +986,6 @@ impl CoordStore {
         conn.execute_batch(SCHEMA)?;
         ensure_digest_seq_column(&conn)?;
         ensure_intents_samples_column(&conn)?;
-        ensure_intents_cwd_column(&conn)?;
         ensure_footprint_detail_column(&conn)?;
         let days = footprint_retention_days();
         prune_old_footprints(&conn, days)?;
@@ -1011,7 +1000,6 @@ impl CoordStore {
         conn.execute_batch(SCHEMA)?;
         ensure_digest_seq_column(&conn)?;
         ensure_intents_samples_column(&conn)?;
-        ensure_intents_cwd_column(&conn)?;
         ensure_footprint_detail_column(&conn)?;
         let days = footprint_retention_days();
         prune_old_footprints(&conn, days)?;

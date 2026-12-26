@@ -491,6 +491,42 @@ async fn a_session_that_left_the_grant_is_hidden_whole() {
     assert_eq!(one["results"][0]["record"]["text"], "rocket elsewhere");
 }
 
+/// More records than the scan reads in one step.
+#[tokio::test]
+async fn a_large_store_is_listed_completely() {
+    let f = Fixture::new().await;
+    for s in 0..600 {
+        let session = format!("s{s:03}");
+        let folder = if s % 3 == 0 { PRIVATE } else { APP };
+        for r in 0..20 {
+            let id = format!("{session}-{r}");
+            f.services.session_index.add(&session, &id).await;
+            let record = json!({ "kind": "state", "project_cwd": folder });
+            let record = serde_json::from_value(record).unwrap();
+            f.services
+                .fragment_metadata
+                .write()
+                .await
+                .insert(id, record);
+        }
+    }
+    let (mut seen, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let page: Value = f.get(&format!("/sessions?limit=100{cursor}")).await.json();
+        assert_eq!(page["total"], 400);
+        for session in page["sessions"].as_array().unwrap() {
+            assert_eq!(session["records"], 20, "{session}");
+            seen.push(session["session_id"].as_str().unwrap().to_string());
+        }
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    let expected = (0..600).filter(|s| s % 3 != 0).map(|s| format!("s{s:03}"));
+    assert_eq!(seen, expected.collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn prompts_are_not_shown_word_for_word() {
     let f = Fixture::new().await;

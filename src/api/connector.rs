@@ -49,6 +49,9 @@ const CONCURRENT_REQUESTS: usize = 4;
 /// How old the candidate index may be. It only decides which records are
 /// considered; what is returned is always checked live.
 const INDEX_MAX_AGE: Duration = Duration::from_secs(60);
+/// Records looked at before the scan lets go of the store. Every agent that
+/// saves a memory meanwhile waits for it.
+const RECORDS_PER_LOCK: usize = 5_000;
 /// Rejected requests written to the audit log per minute. The rest are counted.
 const AUDITED_REJECTIONS_PER_MINUTE: u32 = 60;
 /// Old files kept of each log, `AUDIT_MAX_BYTES` each.
@@ -532,14 +535,37 @@ fn project_of<'a>(scope: &'a Scope, meta: &HashMap<String, Value>) -> Option<&'a
         .then_some(project)
 }
 
-/// Those of `sessions` with a record in a folder outside `scope`. They are not
-/// shown at all.
+type Metadata = HashMap<String, HashMap<String, Value>>;
+
+/// Whether a session, given all its records, has one in a folder outside
+/// `scope`. Such a session is not shown at all.
 ///
 /// Records saved before `other_cwds` existed name one folder, whatever else
 /// their text came from. That only happens in a session that moved between
 /// folders, and this is how such a session is recognised.
 ///
 /// `scope` must be all that was granted, not one project of it.
+fn left_the_grant<'a>(
+    scope: &Scope,
+    metadata: &Metadata,
+    mut records: impl Iterator<Item = &'a String>,
+) -> bool {
+    records.any(|id| {
+        let folder = metadata.get(id).and_then(|m| text_of(m, "project_cwd"));
+        folder.is_some_and(|f| scope.project_of(Some(f)).is_none())
+    })
+}
+
+/// A session's records: those that can be shown, and those that were deleted. A
+/// deleted record still tells where the session has been.
+async fn records_of(services: &ContextNestServices, session: &str) -> (Vec<String>, Vec<String>) {
+    (
+        services.session_index.list_active(session).await,
+        services.session_index.list_deleted(session).await,
+    )
+}
+
+/// Those of `sessions` that [`left_the_grant`].
 async fn sessions_leaving(
     services: &ContextNestServices,
     scope: &Scope,
@@ -547,15 +573,9 @@ async fn sessions_leaving(
 ) -> HashSet<String> {
     let mut leaving = HashSet::new();
     for session in sessions {
-        let mut ids = services.session_index.list_active(&session).await;
-        // A deleted record still tells where the session has been.
-        ids.extend(services.session_index.list_deleted(&session).await);
+        let (active, deleted) = records_of(services, &session).await;
         let metadata = services.fragment_metadata.read().await;
-        let outside = ids
-            .iter()
-            .filter_map(|id| text_of(metadata.get(id)?, "project_cwd"))
-            .any(|folder| scope.project_of(Some(folder)).is_none());
-        if outside {
+        if left_the_grant(scope, &metadata, active.iter().chain(&deleted)) {
             leaving.insert(session);
         }
     }
@@ -593,79 +613,88 @@ struct Index {
 }
 
 impl Index {
-    /// Must run on a blocking thread: it walks the whole store.
-    fn build(services: &ContextNestServices, scope: Scope) -> Self {
+    /// Walks the whole store, so it must not run on the server's main threads.
+    async fn build(services: &ContextNestServices, scope: Scope) -> Self {
         let mut kinds: HashMap<String, Arc<str>> = HashMap::new();
-        let mut ids = Vec::new();
-        let mut rest = Vec::new();
-        {
-            let metadata = services.fragment_metadata.blocking_read();
-            for (id, meta) in metadata.iter() {
-                let Some(project) = project_of(&scope, meta) else {
-                    continue;
-                };
-                let folder = text_of(meta, "project_cwd");
-                let kind = text_of(meta, "kind").unwrap_or("unknown");
-                let kind = kinds
-                    .entry(kind.to_string())
-                    .or_insert_with(|| Arc::from(kind))
-                    .clone();
-                ids.push(id.clone());
-                rest.push((
-                    project.to_string(),
-                    folder.unwrap_or("").to_string(),
-                    kind,
-                    millis(text_of(meta, "ts")),
-                ));
-            }
-        }
-        let owners = services.session_index.active_owners_blocking(&ids);
-        let candidates = owners.iter().flatten().cloned().collect();
-        let leaving = tokio::runtime::Handle::current()
-            .block_on(sessions_leaving(services, &scope, candidates));
-
-        let mut positions: HashMap<(String, String), usize> = HashMap::new();
         let mut sessions: Vec<SessionEntry> = Vec::new();
-        let mut entries = Vec::with_capacity(ids.len());
-        for ((id, owner), (project, folder, kind, ts)) in ids.into_iter().zip(owners).zip(rest) {
-            let Some(session_id) = owner.filter(|s| !leaving.contains(s)) else {
-                continue;
-            };
-            let session = *positions
-                .entry((session_id.clone(), project.clone()))
-                .or_insert_with(|| {
-                    sessions.push(SessionEntry {
-                        session_id,
-                        project,
-                        project_cwd: folder.clone(),
-                        last_ts: None,
-                        records: 0,
-                        kinds: BTreeMap::new(),
-                        title: None,
-                    });
-                    sessions.len() - 1
-                });
-            let summary = &mut sessions[session];
-            summary.records += 1;
-            *summary.kinds.entry(kind.clone()).or_default() += 1;
-            // The folder of the newest record, or the smallest on a tie, so the
-            // answer does not depend on the order of the map.
-            if ts > summary.last_ts || (ts == summary.last_ts && folder < summary.project_cwd) {
-                summary.last_ts = ts;
-                summary.project_cwd = folder;
+        let mut entries = Vec::new();
+        let mut names = services
+            .session_index
+            .list_all_sessions()
+            .await
+            .into_iter()
+            .peekable();
+        while names.peek().is_some() {
+            let mut batch = Vec::new();
+            let mut size = 0;
+            while size < RECORDS_PER_LOCK {
+                let Some(name) = names.next() else { break };
+                let (active, deleted) = records_of(services, &name).await;
+                size += active.len() + deleted.len();
+                batch.push((name, active, deleted));
             }
-            if GOAL_KINDS.contains(&&*kind) {
-                let title = (ts, id.clone());
-                if summary.title.as_ref().map_or(true, |t| *t < title) {
-                    summary.title = Some(title);
+            let metadata = services.fragment_metadata.read().await;
+            for (session_id, active, deleted) in batch {
+                if left_the_grant(&scope, &metadata, active.iter().chain(&deleted)) {
+                    continue;
+                }
+                // One entry for each project the session worked in.
+                let first = sessions.len();
+                for id in active {
+                    let Some(meta) = metadata.get(&id) else {
+                        continue;
+                    };
+                    let Some(project) = project_of(&scope, meta) else {
+                        continue;
+                    };
+                    let folder = text_of(meta, "project_cwd").unwrap_or("");
+                    let kind = text_of(meta, "kind").unwrap_or("unknown");
+                    let ts = millis(text_of(meta, "ts"));
+                    let known = sessions[first..].iter().position(|s| s.project == project);
+                    let session = known.map_or(sessions.len(), |at| first + at);
+                    if known.is_none() {
+                        sessions.push(SessionEntry {
+                            session_id: session_id.clone(),
+                            project: project.to_string(),
+                            project_cwd: folder.to_string(),
+                            last_ts: None,
+                            records: 0,
+                            kinds: BTreeMap::new(),
+                            title: None,
+                        });
+                    }
+                    let kind = match kinds.get(kind) {
+                        Some(kind) => kind.clone(),
+                        None => {
+                            let shared: Arc<str> = Arc::from(kind);
+                            kinds.insert(kind.to_string(), shared.clone());
+                            shared
+                        }
+                    };
+                    let summary = &mut sessions[session];
+                    summary.records += 1;
+                    *summary.kinds.entry(kind.clone()).or_default() += 1;
+                    // The folder of the newest record, or the smallest on a tie,
+                    // so the answer does not depend on the order of the map.
+                    let tied = ts == summary.last_ts && folder < summary.project_cwd.as_str();
+                    if ts > summary.last_ts || tied {
+                        summary.last_ts = ts;
+                        summary.project_cwd = folder.to_string();
+                    }
+                    if GOAL_KINDS.contains(&&*kind) {
+                        let title = (ts, id.clone());
+                        if summary.title.as_ref().map_or(true, |t| *t < title) {
+                            summary.title = Some(title);
+                        }
+                    }
+                    entries.push(Entry {
+                        id,
+                        session,
+                        kind,
+                        ts,
+                    });
                 }
             }
-            entries.push(Entry {
-                id,
-                session,
-                kind,
-                ts,
-            });
         }
 
         // Entries point at sessions by position, so sort through a permutation.
@@ -730,9 +759,11 @@ impl Connector {
         let connector = self.clone();
         let scope = grant.scope.clone();
         let credential = grant.credential.clone();
+        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let index = Arc::new(Index::build(&connector.services, scope));
+            let index = runtime.block_on(Index::build(&connector.services, scope));
+            let index = Arc::new(index);
             // Stored from here, so the scan is not wasted if the request that
             // asked for it is gone by now.
             connector.indexes().insert(credential, index.clone());
