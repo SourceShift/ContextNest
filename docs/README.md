@@ -17,6 +17,9 @@ Curated entry points for understanding and using ContextNest.
   generic HTTP for Voyage / Cohere / Jina / Mistral / TEI). Custom
   provider trait for anything else.
 
+- [**connector.md**](connector.md) — give one outside agent read-only access to
+  the projects you choose: client contract, setup, token rotation, audit log.
+
 ## Upgrading
 
 - [**upgrading/v0.2.0.md**](upgrading/v0.2.0.md) — moving an existing

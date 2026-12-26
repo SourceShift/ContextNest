@@ -57,7 +57,8 @@ use tracing::{error, warn};
 use crate::api::coord_footprints::glob_match;
 use crate::api::coord_topics;
 use crate::services::coord_store::{
-    validate_principal_id, CoordStore, CoordStoreResult, Message, PrincipalUpsert, TurnDigest,
+    validate_principal_id, CapturedPrompt, CoordStore, CoordStoreResult, Message, PrincipalUpsert,
+    TurnDigest,
 };
 use crate::services::ContextNestServices;
 
@@ -722,6 +723,7 @@ pub async fn coord_turn(
             let store = services.coord_store.clone();
             let pid_owned = pid.clone();
             let text_owned = text.clone();
+            let cwd = input.inner.cwd.clone();
             // Read blend knobs on the request path so the spawned
             // task stays deterministic under ENV_LOCK: tests that flip
             // these between calls see the change on the next turn,
@@ -733,7 +735,10 @@ pub async fn coord_turn(
                     Ok(v) if !v.is_empty() => {
                         if let Err(e) = store.upsert_intent_blended(
                             &pid_owned,
-                            &text_owned,
+                            CapturedPrompt {
+                                text: &text_owned,
+                                cwd: cwd.as_deref(),
+                            },
                             &v,
                             Utc::now(),
                             alpha,

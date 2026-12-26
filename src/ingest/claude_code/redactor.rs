@@ -129,6 +129,21 @@ impl Redactor {
         Self { rules }
     }
 
+    /// Add rules as `(name, regex)` pairs; the name is also the label.
+    ///
+    /// Panics on an invalid pattern: these are compiled-in rules, and dropping
+    /// one silently would let through what it was meant to catch.
+    pub fn with_rules(mut self, rules: &[(&str, &str)]) -> Self {
+        for (name, pattern) in rules {
+            self.rules.push(RedactionRule {
+                name: name.to_string(),
+                regex: Regex::new(pattern).expect("built-in redaction pattern"),
+                label: name.to_string(),
+            });
+        }
+        self
+    }
+
     /// Load user-supplied patterns from a TOML file and merge with the
     /// built-in defaults. Returns the default set when the file is
     /// absent or malformed (logged at warn level) — the absence of a
@@ -175,56 +190,46 @@ impl Redactor {
         base
     }
 
-    /// Apply every rule to `text`. Rules are applied in declaration
-    /// order; the first match at any byte position wins. The Luhn check
-    /// is enforced for `credit_card_candidate` matches so generic
-    /// numeric runs don't false-positive.
+    /// Replace everything any rule matches. Rules are matched independently
+    /// against the original text, so one hit cannot hide another; overlapping
+    /// hits become one, labelled by the hit that starts first (then by rule
+    /// order). The Luhn check is enforced for `credit_card_candidate` matches
+    /// so generic numeric runs don't false-positive.
     pub fn redact(&self, text: &str) -> RedactionResult {
-        let original_len = text.len();
-        let mut out = String::with_capacity(original_len);
-        let mut cursor = 0usize;
-        let mut count = 0usize;
-        let mut redacted_chars = 0usize;
-        // Greedy left-to-right: at each cursor position, find the
-        // earliest rule match, apply it, advance past the match.
-        loop {
-            let mut next: Option<(usize, usize, &RedactionRule)> = None;
-            for rule in &self.rules {
-                let Some(m) = rule.regex.find_at(text, cursor) else {
-                    continue;
-                };
-                if rule.name == "credit_card_candidate" && !luhn_ok(m.as_str()) {
-                    continue;
-                }
-                match next {
-                    None => next = Some((m.start(), m.end(), rule)),
-                    Some((start, _, _)) if m.start() < start => {
-                        next = Some((m.start(), m.end(), rule))
-                    }
-                    _ => {}
-                }
-            }
-            match next {
-                None => {
-                    out.push_str(&text[cursor..]);
-                    break;
-                }
-                Some((start, end, rule)) => {
-                    out.push_str(&text[cursor..start]);
-                    out.push_str(&format!("[REDACTED:{}]", rule.label));
-                    redacted_chars += end - start;
-                    cursor = end;
-                    count += 1;
-                }
+        let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+        for rule in &self.rules {
+            let card = rule.name == "credit_card_candidate";
+            hits.extend(
+                rule.regex
+                    .find_iter(text)
+                    .filter(|m| !m.is_empty() && (!card || luhn_ok(m.as_str())))
+                    .map(|m| (m.start(), m.end(), rule.label.as_str())),
+            );
+        }
+        // Stable, so rule order breaks ties.
+        hits.sort_by_key(|(start, _, _)| *start);
+        let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(hits.len());
+        for (start, end, label) in hits {
+            match spans.last_mut() {
+                Some(last) if start < last.1 => last.1 = last.1.max(end),
+                _ => spans.push((start, end, label)),
             }
         }
-        let redacted_len = out.len();
+
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for (start, end, label) in &spans {
+            out.push_str(&text[cursor..*start]);
+            out.push_str(&format!("[REDACTED:{label}]"));
+            cursor = *end;
+        }
+        out.push_str(&text[cursor..]);
         RedactionResult {
+            num_redactions: spans.len(),
+            original_len: text.len(),
+            redacted_len: out.len(),
+            redacted_chars: spans.iter().map(|(start, end, _)| end - start).sum(),
             text: out,
-            num_redactions: count,
-            original_len,
-            redacted_len,
-            redacted_chars,
         }
     }
 }
@@ -394,6 +399,25 @@ mod tests {
                      and key2 AKIAIOSFODNN7EXAMPLE";
         let result = r.redact(mixed);
         assert_eq!(result.num_redactions, 2, "got: {}", result.text);
+    }
+
+    #[test]
+    fn one_match_does_not_hide_another() {
+        let r = Redactor::with_defaults().with_rules(&[
+            ("outer", r"DB_URL=\w+"),
+            ("url_password", r"\b\w+://\w+:\w+@"),
+        ]);
+        // A number that is not a card, then one that is.
+        let card = r.redact("build 1766745420001 paid with 4242424242424242 today");
+        assert_eq!(
+            card.text,
+            "build 1766745420001 paid with [REDACTED:credit_card] today"
+        );
+        // The first match ends inside the second.
+        let url = r.redact("DB_URL=postgres://admin:hunter2@db/x");
+        assert_eq!(url.text, "[REDACTED:outer]db/x");
+        assert_eq!(url.num_redactions, 1);
+        assert_eq!(url.redacted_chars, "DB_URL=postgres://admin:hunter2@".len());
     }
 
     #[test]

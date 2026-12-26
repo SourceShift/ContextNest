@@ -313,6 +313,23 @@ pub struct Intent {
     pub dim: usize,
     pub updated_at: DateTime<Utc>,
     pub samples: i64,
+    /// The folder `text` was typed in. `None` when it was not recorded. The
+    /// principal's own `cwd` is no substitute: it moves on while the text stays.
+    pub cwd: Option<String>,
+}
+
+/// A captured prompt and the folder it was typed in, so neither is stored
+/// without the other.
+#[derive(Debug, Clone, Copy)]
+pub struct CapturedPrompt<'a> {
+    pub text: &'a str,
+    pub cwd: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for CapturedPrompt<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, cwd: None }
+    }
 }
 
 /// Concord P3 — best match across non-lineage live intents (used by the
@@ -459,7 +476,7 @@ fn normalized(v: &[f32]) -> Vec<f32> {
 fn write_intent_row(
     conn: &Connection,
     principal_id: &str,
-    text: &str,
+    prompt: CapturedPrompt<'_>,
     embedding: &[f32],
     samples: i64,
     at: DateTime<Utc>,
@@ -468,15 +485,24 @@ fn write_intent_row(
     let now_str = fmt_ts(at);
     let dim = embedding.len() as i64;
     conn.execute(
-        "INSERT INTO intents (principal_id, text, embedding, dim, updated_at, samples)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO intents (principal_id, text, embedding, dim, updated_at, samples, cwd)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(principal_id) DO UPDATE SET
             text       = excluded.text,
             embedding  = excluded.embedding,
             dim        = excluded.dim,
             updated_at = excluded.updated_at,
-            samples    = excluded.samples",
-        params![principal_id, text, blob, dim, now_str, samples],
+            samples    = excluded.samples,
+            cwd        = excluded.cwd",
+        params![
+            principal_id,
+            prompt.text,
+            blob,
+            dim,
+            now_str,
+            samples,
+            prompt.cwd
+        ],
     )?;
     Ok(())
 }
@@ -678,7 +704,7 @@ fn ensure_digest_seq_column(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Idempotent migration for the `intents.samples` column (Concord
-/// P3b). Same shape as `ensure_digest_seq_column`: a fresh DB builds
+/// P3b), and for `intents.cwd` after it. Same shape as `ensure_digest_seq_column`: a fresh DB builds
 /// the column via SCHEMA, an upgraded DB gets it from `ALTER TABLE …
 /// ADD COLUMN`, and a second `open()` is a no-op. `NOT NULL DEFAULT
 /// 1` is legal for `ALTER TABLE ADD COLUMN` in SQLite, so pre-P3b
@@ -694,6 +720,10 @@ fn ensure_intents_samples_column(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE intents ADD COLUMN samples INTEGER NOT NULL DEFAULT 1",
             [],
         )?;
+    }
+    // Rows written before this column keep NULL until their text is replaced.
+    if !cols.iter().any(|c| c == "cwd") {
+        conn.execute("ALTER TABLE intents ADD COLUMN cwd TEXT", [])?;
     }
     Ok(())
 }
@@ -890,7 +920,8 @@ const SCHEMA: &str = "
         embedding    BLOB NOT NULL,
         dim          INTEGER NOT NULL,
         updated_at   TEXT NOT NULL,
-        samples      INTEGER NOT NULL DEFAULT 1
+        samples      INTEGER NOT NULL DEFAULT 1,
+        cwd          TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_intents_updated ON intents(updated_at);
     CREATE TABLE IF NOT EXISTS topic_notices (
@@ -2300,10 +2331,10 @@ impl CoordStore {
     /// with `InvalidBody` — the hook's spawned task would otherwise
     /// write a 0-vector that matches every other 0-vector by
     /// definition.
-    pub fn upsert_intent(
+    pub fn upsert_intent<'a>(
         &self,
         principal_id: &str,
-        text: &str,
+        prompt: impl Into<CapturedPrompt<'a>>,
         embedding: &[f32],
         at: DateTime<Utc>,
     ) -> CoordStoreResult<()> {
@@ -2314,7 +2345,7 @@ impl CoordStore {
             ));
         }
         let conn = self.lock();
-        write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
+        write_intent_row(&conn, principal_id, prompt.into(), embedding, 1, at)?;
         Ok(())
     }
 
@@ -2342,15 +2373,16 @@ impl CoordStore {
     /// Re-entering `self.lock()` would deadlock the non-reentrant
     /// mutex, so the inner SELECT and write go through free helpers
     /// that take `&Connection`.
-    pub fn upsert_intent_blended(
+    pub fn upsert_intent_blended<'a>(
         &self,
         principal_id: &str,
-        text: &str,
+        prompt: impl Into<CapturedPrompt<'a>>,
         embedding: &[f32],
         at: DateTime<Utc>,
         alpha: f32,
         window_secs: i64,
     ) -> CoordStoreResult<()> {
+        let prompt = prompt.into();
         validate_principal_id(principal_id)?;
         if embedding.is_empty() {
             return Err(CoordStoreError::InvalidBody(
@@ -2363,9 +2395,10 @@ impl CoordStore {
             )));
         }
         let conn = self.lock();
-        let existing: Option<(String, Vec<u8>, i64, String, i64)> = conn
+        #[allow(clippy::type_complexity)]
+        let existing: Option<(String, Vec<u8>, i64, String, i64, Option<String>)> = conn
             .query_row(
-                "SELECT text, embedding, dim, updated_at, samples
+                "SELECT text, embedding, dim, updated_at, samples, cwd
                  FROM intents WHERE principal_id = ?1",
                 params![principal_id],
                 |r| {
@@ -2375,18 +2408,25 @@ impl CoordStore {
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let (existing_text, existing_blob, existing_dim, existing_ts, existing_samples) =
-            match existing {
-                Some(t) => t,
-                None => {
-                    write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
-                    return Ok(());
-                }
-            };
+        let (
+            existing_text,
+            existing_blob,
+            existing_dim,
+            existing_ts,
+            existing_samples,
+            existing_cwd,
+        ) = match existing {
+            Some(t) => t,
+            None => {
+                write_intent_row(&conn, principal_id, prompt, embedding, 1, at)?;
+                return Ok(());
+            }
+        };
 
         let new_dim = embedding.len() as i64;
         let replace_dim = existing_dim != new_dim;
@@ -2398,7 +2438,7 @@ impl CoordStore {
         let new_norm = l2_norm(embedding);
         let new_norm_ok = new_norm.is_finite() && new_norm > 0.0;
         if replace_dim || stale || replace_alpha || !new_norm_ok {
-            write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
+            write_intent_row(&conn, principal_id, prompt, embedding, 1, at)?;
             return Ok(());
         }
 
@@ -2408,7 +2448,7 @@ impl CoordStore {
         let old_vec = decode_embedding(&existing_blob)?;
         let old_norm = l2_norm(&old_vec);
         if !old_norm.is_finite() || old_norm <= 0.0 {
-            write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
+            write_intent_row(&conn, principal_id, prompt, embedding, 1, at)?;
             return Ok(());
         }
 
@@ -2419,7 +2459,7 @@ impl CoordStore {
             // Length mismatch is already guarded by the dim check above,
             // but defense-in-depth: replace if normalization collapsed a
             // dim.
-            write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
+            write_intent_row(&conn, principal_id, prompt, embedding, 1, at)?;
             return Ok(());
         }
         let alpha_f = f64::from(alpha);
@@ -2429,25 +2469,28 @@ impl CoordStore {
         }
         let mixed_norm = l2_norm(&mixed);
         if !mixed_norm.is_finite() || mixed_norm <= f32::EPSILON {
-            write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
+            write_intent_row(&conn, principal_id, prompt, embedding, 1, at)?;
             return Ok(());
         }
         let stored = normalized(&mixed);
         if stored.is_empty() {
-            write_intent_row(&conn, principal_id, text, embedding, 1, at)?;
+            write_intent_row(&conn, principal_id, prompt, embedding, 1, at)?;
             return Ok(());
         }
 
         // Cosine of the two unit vectors = their dot product.
         let cos: f32 = n_old.iter().zip(n_new.iter()).map(|(a, b)| *a * *b).sum();
-        let stored_text = if cos.is_finite() && cos >= INTENT_TEXT_KEEP_COS {
-            text
+        let stored_prompt = if cos.is_finite() && cos >= INTENT_TEXT_KEEP_COS {
+            prompt
         } else {
-            existing_text.as_str()
+            CapturedPrompt {
+                text: &existing_text,
+                cwd: existing_cwd.as_deref(),
+            }
         };
 
         let samples = existing_samples.saturating_add(1);
-        write_intent_row(&conn, principal_id, stored_text, &stored, samples, at)?;
+        write_intent_row(&conn, principal_id, stored_prompt, &stored, samples, at)?;
         Ok(())
     }
 
@@ -2459,9 +2502,10 @@ impl CoordStore {
             return Ok(None);
         }
         let conn = self.lock();
-        let row: Option<(String, String, Vec<u8>, i64, String, i64)> = conn
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, String, Vec<u8>, i64, String, i64, Option<String>)> = conn
             .query_row(
-                "SELECT principal_id, text, embedding, dim, updated_at, samples
+                "SELECT principal_id, text, embedding, dim, updated_at, samples, cwd
                  FROM intents WHERE principal_id = ?1",
                 params![principal_id],
                 |r| {
@@ -2472,13 +2516,14 @@ impl CoordStore {
                         r.get::<_, i64>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, i64>(5)?,
+                        r.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
             .optional()?;
         match row {
             None => Ok(None),
-            Some((pid, text, blob, dim, updated_at, samples)) => {
+            Some((pid, text, blob, dim, updated_at, samples, cwd)) => {
                 let embedding = decode_embedding(&blob)?;
                 Ok(Some(Intent {
                     principal_id: pid,
@@ -2487,6 +2532,7 @@ impl CoordStore {
                     dim: dim.max(0) as usize,
                     updated_at: parse_ts(&updated_at)?,
                     samples,
+                    cwd,
                 }))
             }
         }
@@ -3004,13 +3050,14 @@ fn live_intents_in(
 ) -> CoordStoreResult<Vec<Intent>> {
     let cutoff = fmt_ts(now - ChronoDuration::seconds(window_secs));
     let mut stmt = conn.prepare(
-        "SELECT i.principal_id, i.text, i.embedding, i.dim, i.updated_at, i.samples
+        "SELECT i.principal_id, i.text, i.embedding, i.dim, i.updated_at, i.samples, i.cwd
          FROM intents i
          INNER JOIN principals p ON p.principal_id = i.principal_id
          WHERE p.ended_at IS NULL AND i.updated_at >= ?1
          ORDER BY i.updated_at DESC",
     )?;
-    let rows: Vec<(String, String, Vec<u8>, i64, String, i64)> = stmt
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(String, String, Vec<u8>, i64, String, i64, Option<String>)> = stmt
         .query_map(params![cutoff], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -3019,12 +3066,13 @@ fn live_intents_in(
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     let mut out = Vec::with_capacity(rows.len());
-    for (pid, text, blob, dim, updated_at, samples) in rows {
+    for (pid, text, blob, dim, updated_at, samples, cwd) in rows {
         let embedding = decode_embedding(&blob)?;
         out.push(Intent {
             principal_id: pid,
@@ -3033,6 +3081,7 @@ fn live_intents_in(
             dim: dim.max(0) as usize,
             updated_at: parse_ts(&updated_at)?,
             samples,
+            cwd,
         });
     }
     Ok(out)

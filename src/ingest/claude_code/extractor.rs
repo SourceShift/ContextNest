@@ -10,8 +10,8 @@
 //! `docs/roadmap/epics/cc-ingest/E-embedding-clustering.md`) swaps in
 //! embedding cosine similarity via `EmbeddingService`.
 
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::event::{extract_zinsight_blocks, RawEvent};
 use crate::error::ContextNestResult;
@@ -674,6 +674,20 @@ pub fn extract_memories(
             rec = rec.with_meta("topics", Value::Array(topics_value));
         }
         out.push(rec);
+    }
+
+    // A record can draw on any event of the chunk, and `project_cwd` names one
+    // folder for all of them. Name the others too, so whoever decides access by
+    // folder can see that the text may come from somewhere else.
+    let others: BTreeSet<&str> = events
+        .iter()
+        .filter_map(RawEvent::folder)
+        .filter(|cwd| !cwd.is_empty() && *cwd != project_cwd)
+        .collect();
+    if !others.is_empty() {
+        for rec in &mut out {
+            rec.metadata.insert("other_cwds".into(), json!(others));
+        }
     }
 
     out

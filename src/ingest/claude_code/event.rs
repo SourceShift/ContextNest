@@ -39,6 +39,15 @@ pub struct RawEvent {
     pub extra: serde_json::Map<String, Value>,
 }
 
+impl RawEvent {
+    /// The folder the agent was in, wherever this transcript format puts it.
+    pub fn folder(&self) -> Option<&str> {
+        self.cwd
+            .as_deref()
+            .or_else(|| codex_payload_str(self, "cwd"))
+    }
+}
+
 /// `message` field on `user` and `assistant` events.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Message {
@@ -97,10 +106,7 @@ pub fn parse_session_string(content: &str) -> (Vec<RawEvent>, SessionMetadata) {
                         .or_else(|| codex_payload_str(&ev, "id").map(str::to_string));
                 }
                 if metadata.cwd.is_none() {
-                    metadata.cwd = ev
-                        .cwd
-                        .clone()
-                        .or_else(|| codex_payload_str(&ev, "cwd").map(str::to_string));
+                    metadata.cwd = ev.folder().map(str::to_string);
                 }
                 if metadata.first_timestamp.is_none() {
                     metadata.first_timestamp.clone_from(&ev.timestamp);
