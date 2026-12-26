@@ -138,15 +138,16 @@ that part of the transcript also touched other folders, they are recorded too
   a folder in which every `-` became `/`. Such a folder can fall under the wrong
   project. Look for them in the `project_cwd` list before granting a project.
 
-#### Update the server and the shipping agents together
+#### Update every copy of the binary together
 
-`other_cwds` is written where the transcript is read. If agents send their
-memories with `contextnest ingest ship`, that is the agent's computer, not the
-server. With only the server updated everything appears to work, but new records
-still have one folder each and the limit above keeps applying to them.
+`other_cwds` is written where the transcript is read. If memories reach the server
+over the network, for example from `contextnest ingest claude-code --substrate`,
+that is the agent's computer, not the server. With only the server updated
+everything appears to work, but new records still have one folder each and the
+limit above keeps applying to them.
 
 Before granting anything, check it end to end: let an agent in a granted folder
-run a command in another folder, wait for the turn to be sent, and look at that
+run a command in another folder, wait for the turn to be stored, and look at that
 session's newest records on the main API. They must have `other_cwds`.
 
 ### 2. Token

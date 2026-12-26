@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /connector/v1/*`. Tokens are stored as hashes, expire, and can be revoked
   or rotated without a restart; requests are rate-limited and audited, and a
   search makes at most one paid embedding call. Off by default. Update the
-  server and every `contextnest ingest ship` agent together: the agents record
-  which folders a memory came from. See `docs/connector.md`.
+  server and every computer that sends it memories together: the folders a
+  memory came from are recorded where its transcript is read. See
+  `docs/connector.md`.
 - **Resident-memory ceiling** (`CONTEXTNEST_MAX_RSS_MB`, default half of
   physical memory): the server warns at 80 % and exits with code 70 at 100 %
   instead of growing until the host's compressor runs out of swap. Sampled
