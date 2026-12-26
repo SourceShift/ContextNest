@@ -18,7 +18,7 @@ at that listener, and the main API's routes do not exist there.
 | | |
 |---|---|
 | Base URL | `https://<public_host>/connector/v1` |
-| Auth | `Authorization: Bearer <token>` on every request, `health` included |
+| Auth | `Authorization: Bearer <token>` on every request, `health` included. For clients that cannot control it, `Bearer` may be missing or doubled |
 | Methods | `GET` only. Anything else is `405` |
 | Format | JSON. Errors are `{"error": "<reason>"}` |
 | Correlation | Every reply has `x-request-id`, which is also in the audit log |

@@ -466,11 +466,7 @@ fn admit(
             "unknown host",
         ));
     }
-    let token = header_text(request, "authorization")
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim())
-        .unwrap_or("");
+    let token = header_text(request, "authorization").map_or("", bare_token);
     let credential = policy.authenticate(token, now).map_err(|denied| {
         let message = match denied {
             Denied::Unauthorized => "missing or unknown token",
@@ -504,6 +500,20 @@ fn admit(
 
 fn busy() -> ApiError {
     ApiError::retry(StatusCode::SERVICE_UNAVAILABLE, "busy, try again", 5)
+}
+
+/// The token in an `Authorization` value. Clients differ in whether they add
+/// `Bearer` themselves, so it may be missing or doubled. What is left must
+/// still be the exact token.
+fn bare_token(value: &str) -> &str {
+    let mut rest = value.trim();
+    while let Some((scheme, after)) = rest.split_once(' ') {
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            break;
+        }
+        rest = after.trim_start();
+    }
+    rest
 }
 
 fn header_text<'a>(request: &'a Request, name: &str) -> Option<&'a str> {

@@ -279,6 +279,64 @@ async fn nothing_answers_without_a_valid_token() {
 }
 
 #[tokio::test]
+async fn the_word_bearer_may_be_missing_or_doubled_but_the_token_must_be_exact() {
+    let f = Fixture::new().await;
+    f.store("s1", Some(APP), "state", "visible text").await;
+    let send = |value: String| {
+        f.server
+            .get("/connector/v1/sessions/s1")
+            .add_header("host", HOST)
+            .add_header("authorization", value)
+    };
+    let forms = |token: &str| {
+        [
+            format!("Bearer {token}"),
+            token.to_string(),
+            format!("Bearer Bearer {token}"),
+            format!("bearer  {token} "),
+        ]
+    };
+    for value in forms(TOKEN) {
+        let response = send(value.clone()).await;
+        assert_eq!(response.status_code(), 200, "{value:?}");
+        assert!(response.text().contains("visible"), "{value:?}");
+    }
+
+    let short = &TOKEN[..TOKEN.len() - 1];
+    let long = format!("{TOKEN}A");
+    let unprefixed = TOKEN.trim_start_matches("cnr_");
+    let lowercase = TOKEN.to_lowercase();
+    let hashed = hash(TOKEN);
+    for wrong in [
+        OTHER_TOKEN,
+        short,
+        &long,
+        unprefixed,
+        &lowercase,
+        &hashed,
+        "",
+    ] {
+        for value in forms(wrong) {
+            let response = send(value.clone()).await;
+            assert_eq!(response.status_code(), 401, "{value:?}");
+            assert!(!response.text().contains("visible"), "{value:?}");
+        }
+    }
+    for value in [
+        "Bearer".to_string(),
+        format!("Basic {TOKEN}"),
+        format!("Bearer Basic {TOKEN}"),
+        format!("Bearer{TOKEN}"),
+        format!("{TOKEN} {TOKEN}"),
+        format!("{OTHER_TOKEN} {TOKEN}"),
+        format!("{TOKEN},{OTHER_TOKEN}"),
+    ] {
+        let response = send(value.clone()).await;
+        assert_eq!(response.status_code(), 401, "{value:?}");
+    }
+}
+
+#[tokio::test]
 async fn editing_the_settings_revokes_rotates_and_expires_at_once() {
     let f = Fixture::new().await;
     assert_eq!(f.get("/health").await.status_code(), 200);
