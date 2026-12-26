@@ -760,8 +760,9 @@ async fn credentials_inside_memories_are_hidden() {
         f.store("s1", Some(APP), "goal_phase", &text).await;
     }
     // Cut where the text shown ends, and where the copy of it ends: neither
-    // may leave half a token. The key in front shrinks the copy.
-    let key = "-----BEGIN PRIVATE KEY-----".to_string() + &"SECRET".repeat(500);
+    // may leave half a token. The key in front is replaced by a short label,
+    // which moves the end of the copy into the part that is shown.
+    let key = "-----BEGIN PRIVATE KEY-----".to_string() + &"SECRET".repeat(680);
     for (session, text) in [
         ("s2", format!("{}{TOKEN}", "x ".repeat(490))),
         (
