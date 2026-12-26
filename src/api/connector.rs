@@ -68,6 +68,9 @@ const PREVIEW_TEXT_CHARS: usize = 1_000;
 const REDACTION_MARGIN: usize = 4_096;
 /// Kinds that say what a session was about.
 const GOAL_KINDS: [&str; 2] = ["goal_phase", "session_title"];
+/// Kinds that never leave. This one is a session's first three prompts word for
+/// word, which is where a pasted secret is most likely.
+const WITHHELD_KINDS: [&str; 1] = ["initial_prompt_window"];
 /// Metadata that may leave. Anything not listed stays inside.
 const PUBLIC_METADATA: [&str; 17] = [
     "decision",
@@ -91,7 +94,7 @@ const PUBLIC_METADATA: [&str; 17] = [
 
 /// On top of the ingest defaults. These run on text that is about to leave the
 /// machine, so they prefer hiding too much over missing a credential.
-const EXTRA_REDACTIONS: [(&str, &str); 18] = [
+const EXTRA_REDACTIONS: [(&str, &str); 19] = [
     (
         "private_key",
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
@@ -135,14 +138,20 @@ const EXTRA_REDACTIONS: [(&str, &str); 18] = [
         "assigned_secret",
         r#"(?i)[a-z0-9_-]*(?:api[_-]?key|private[_-]?key|secret|token|passwd|password|passphrase|credential)[a-z0-9_-]*\\*["']?\s*[:=]\s*(?:\\*"[^"\n]{4,}|\\*'[^'\n]{4,}|[^\s"']{8,})"#,
     ),
+    // A password can be short, and in a sentence it follows "is", not a colon.
+    // In German too: Passwort, Passwörter, Kennwort.
+    (
+        "password",
+        r#"(?i)[\w-]*(?:passw(?:or[dt]|ört)|passwd|passcode|passphrase|kennw(?:ort|ört))[\w-]*\\*["']?\s*(?:[:=]|\b(?:is|was|ist|war|lautet)\b:?)\s*\\*["']?[^\s"']{4,}"#,
+    ),
     // An environment variable is a strong enough sign for a short value.
     (
         "assigned_secret",
-        r#"\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_?KEY)(?:_[A-Z0-9_]*)?=\\*["']?[^\s"']{3,}"#,
+        r#"\b[A-Z][A-Z0-9_]*(?:PASSWOR[DT]|PASSWD|PASSCODE|PASSPHRASE|KENNWORT|SECRET|TOKEN|API_?KEY)(?:_[A-Z0-9_]*)?=\\*["']?[^\s"']{3,}"#,
     ),
     (
         "secret_argument",
-        r#"(?i)--?[a-z-]*(?:token|password|passwd|passphrase|secret|api-?key)[\s=]+\\*["']?[^\s"']{4,}"#,
+        r#"(?i)--?[a-z-]*(?:token|passwor[dt]|passwd|passcode|passphrase|kennwort|secret|api-?key)[\s=]+\\*["']?[^\s"']{4,}"#,
     ),
     (
         "user_password",
@@ -509,6 +518,9 @@ fn shorten(text: &str, chars: usize) -> String {
 /// `other_cwds` are the other folders its part of the transcript was in. The
 /// text may come from any of them, so all of them must be granted.
 fn project_of<'a>(scope: &'a Scope, meta: &HashMap<String, Value>) -> Option<&'a str> {
+    if text_of(meta, "kind").is_some_and(|kind| WITHHELD_KINDS.contains(&kind)) {
+        return None;
+    }
     let project = scope.project_of(text_of(meta, "project_cwd"))?;
     let others = match meta.get("other_cwds") {
         None => return Some(project),
@@ -518,6 +530,36 @@ fn project_of<'a>(scope: &'a Scope, meta: &HashMap<String, Value>) -> Option<&'a
         .iter()
         .all(|folder| scope.project_of(folder.as_str()).is_some())
         .then_some(project)
+}
+
+/// Those of `sessions` with a record in a folder outside `scope`. They are not
+/// shown at all.
+///
+/// Records saved before `other_cwds` existed name one folder, whatever else
+/// their text came from. That only happens in a session that moved between
+/// folders, and this is how such a session is recognised.
+///
+/// `scope` must be all that was granted, not one project of it.
+async fn sessions_leaving(
+    services: &ContextNestServices,
+    scope: &Scope,
+    sessions: HashSet<String>,
+) -> HashSet<String> {
+    let mut leaving = HashSet::new();
+    for session in sessions {
+        let mut ids = services.session_index.list_active(&session).await;
+        // A deleted record still tells where the session has been.
+        ids.extend(services.session_index.list_deleted(&session).await);
+        let metadata = services.fragment_metadata.read().await;
+        let outside = ids
+            .iter()
+            .filter_map(|id| text_of(metadata.get(id)?, "project_cwd"))
+            .any(|folder| scope.project_of(Some(folder)).is_none());
+        if outside {
+            leaving.insert(session);
+        }
+    }
+    leaving
 }
 
 /// One in-scope record, as small as it can be: a scope may hold hundreds of
@@ -578,12 +620,15 @@ impl Index {
             }
         }
         let owners = services.session_index.active_owners_blocking(&ids);
+        let candidates = owners.iter().flatten().cloned().collect();
+        let leaving = tokio::runtime::Handle::current()
+            .block_on(sessions_leaving(services, &scope, candidates));
 
         let mut positions: HashMap<(String, String), usize> = HashMap::new();
         let mut sessions: Vec<SessionEntry> = Vec::new();
         let mut entries = Vec::with_capacity(ids.len());
         for ((id, owner), (project, folder, kind, ts)) in ids.into_iter().zip(owners).zip(rest) {
-            let Some(session_id) = owner else {
+            let Some(session_id) = owner.filter(|s| !leaving.contains(s)) else {
                 continue;
             };
             let session = *positions
@@ -740,9 +785,11 @@ impl Connector {
     }
 
     /// Load records for output. `None` for a record that is not in `scope`, was
-    /// deleted or does not exist, checked against the live store.
+    /// deleted, does not exist or belongs to a session that left the grant,
+    /// checked against the live store. `scope` is the grant's or a part of it.
     async fn hydrate(
         self: &Arc<Self>,
+        grant: &Grant,
         scope: &Scope,
         ids: &[String],
         max_chars: usize,
@@ -755,10 +802,12 @@ impl Connector {
             };
             records.push(owner);
         }
+        let owners = records.iter().flatten().cloned().collect();
+        let leaving = sessions_leaving(&self.services, &grant.scope, owners).await;
         let mut records: Vec<Option<Record>> = {
             let metadata = self.services.fragment_metadata.read().await;
             let load = |(id, owner): (&String, Option<String>)| {
-                let session_id = owner?;
+                let session_id = owner.filter(|s| !leaving.contains(s))?;
                 let meta = metadata.get(id)?;
                 let project = project_of(scope, meta)?.to_string();
                 let folder = text_of(meta, "project_cwd");
@@ -1056,7 +1105,7 @@ async fn list_sessions(
         .map(|s| s.title.as_ref().map_or(String::new(), |(_, id)| id.clone()))
         .collect();
     let titles = connector
-        .hydrate(&scope, &title_ids, PREVIEW_TEXT_CHARS)
+        .hydrate(&grant, &scope, &title_ids, PREVIEW_TEXT_CHARS)
         .await?;
     let audited = Audited {
         sessions: shown.iter().map(|s| s.session_id.clone()).collect(),
@@ -1136,7 +1185,9 @@ async fn session_detail(
             })
             .collect()
     };
-    if visible.is_empty() {
+    let asked = HashSet::from([session_id.clone()]);
+    let leaving = sessions_leaving(&connector.services, &grant.scope, asked).await;
+    if visible.is_empty() || !leaving.is_empty() {
         // The same answer whether it does not exist or is out of scope.
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no such session"));
     }
@@ -1151,7 +1202,7 @@ async fn session_detail(
         .collect();
     let next_offset = offset.saturating_add(page.len());
     let records: Vec<Record> = connector
-        .hydrate(&grant.scope, &page, DETAIL_TEXT_CHARS)
+        .hydrate(&grant, &grant.scope, &page, DETAIL_TEXT_CHARS)
         .await?
         .into_iter()
         .flatten()
@@ -1231,7 +1282,9 @@ async fn find_sessions(
     ranked.truncate(limit);
 
     let ids: Vec<String> = ranked.iter().map(|(_, (_, id))| id.to_string()).collect();
-    let matches = connector.hydrate(&scope, &ids, PREVIEW_TEXT_CHARS).await?;
+    let matches = connector
+        .hydrate(&grant, &scope, &ids, PREVIEW_TEXT_CHARS)
+        .await?;
     let mut audited = Audited {
         query: connector.audited_query(q),
         ..Audited::default()
@@ -1315,7 +1368,9 @@ async fn search(
     ranked.truncate(limit);
 
     let (scores, ids): (Vec<f32>, Vec<String>) = ranked.into_iter().unzip();
-    let records = connector.hydrate(&scope, &ids, PREVIEW_TEXT_CHARS).await?;
+    let records = connector
+        .hydrate(&grant, &scope, &ids, PREVIEW_TEXT_CHARS)
+        .await?;
     let mut audited = Audited {
         query: connector.audited_query(q),
         ..Audited::default()

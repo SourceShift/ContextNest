@@ -64,6 +64,11 @@ only) has no goal or title.
 ### What it does not give
 
 - **Raw transcripts.** ContextNest stores extracted memories, not transcripts.
+- **Stored prompts word for word** (`initial_prompt_window` records). A pasted
+  secret is most likely there. `/coord/intents` does show up to 500 characters of
+  each agent's latest prompt.
+- **Sessions that left the granted projects.** If any record of a session is in a
+  folder that is not granted, the whole session is hidden.
 - **A guarantee that text is harmless.** Known credential formats are replaced
   with `[REDACTED:…]`, but an unusual secret, or a remark about another project
   made inside a granted one, can still be there. Add patterns of your own to
@@ -122,15 +127,27 @@ to it and rename it.
 #### Which folder a record has
 
 A record carries the folder its agent was in when the memory was saved. When
-that part of the transcript also touched other folders, they are recorded too,
-and all of them must be granted. Two limits:
+that part of the transcript also touched other folders, they are recorded too
+(`other_cwds`), and all of them must be granted. Two limits:
 
 - Records saved before this version have only the one folder. Something typed in
   a private folder shortly before the agent moved to a granted one can be among
-  them.
+  them. Hiding sessions that left the grant covers this, except for a session in
+  which every record has the wrong folder.
 - Records imported with `contextnest ingest claude-code` before this version have
   a folder in which every `-` became `/`. Such a folder can fall under the wrong
   project. Look for them in the `project_cwd` list before granting a project.
+
+#### Update the server and the shipping agents together
+
+`other_cwds` is written where the transcript is read. If agents send their
+memories with `contextnest ingest ship`, that is the agent's computer, not the
+server. With only the server updated everything appears to work, but new records
+still have one folder each and the limit above keeps applying to them.
+
+Before granting anything, check it end to end: let an agent in a granted folder
+run a command in another folder, wait for the turn to be sent, and look at that
+session's newest records on the main API. They must have `other_cwds`.
 
 ### 2. Token
 
@@ -165,8 +182,8 @@ It connects outwards, so no firewall port is opened.
 - Building the list of candidate records reads the whole store once. It is kept
   for up to 60 seconds, so a new record can take that long to appear in lists
   and searches, and a deleted session can still be listed with its counts. The
-  text of a deleted record is never returned, and changes to the settings apply
-  immediately.
+  text of a deleted record, or of a session that has just left the grant, is never
+  returned, and changes to the settings apply immediately.
 
 ## Audit log
 

@@ -431,24 +431,96 @@ async fn records_of_other_projects_never_leave() {
     assert_eq!(not_granted.text(), unknown.text());
 }
 
+/// Its older records may carry the wrong one of the two folders.
 #[tokio::test]
-async fn a_session_across_two_projects_shows_only_its_granted_part() {
+async fn a_session_that_left_the_grant_is_hidden_whole() {
     let f = Fixture::new().await;
-    f.store("mixed", Some(APP), "goal_phase", "open part").await;
-    f.store("mixed", Some(PRIVATE), "goal_phase", "closed part")
+    for (session, folder) in [
+        ("mixed", Some(PRIVATE)),
+        // Saved without a folder: hidden itself, but no sign of having moved.
+        ("whole", None),
+        ("undone", Some(PRIVATE)),
+    ] {
+        f.store(session, Some(APP), "goal_phase", "rocket in the app")
+            .await;
+        f.store(session, folder, "goal_phase", "rocket elsewhere")
+            .await;
+    }
+    // Deleting the private record does not make the rest trustworthy.
+    for id in f.services.session_index.list_active("undone").await {
+        let private = {
+            let metadata = f.services.fragment_metadata.read().await;
+            metadata[&id]["project_cwd"] == json!(PRIVATE)
+        };
+        if private {
+            assert!(f.services.session_index.soft_remove("undone", &id).await);
+        }
+    }
+    f.index().await;
+
+    let listed: Value = f.get("/sessions").await.json();
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["sessions"][0]["session_id"], "whole");
+    assert_eq!(listed["sessions"][0]["records"], 1);
+    for path in ["/sessions/find?q=a+rocket", "/search?q=a+rocket"] {
+        let found: Value = f.get(path).await.json();
+        assert_eq!(found["ranked"], 1, "{path}");
+        assert!(!found.to_string().contains("mixed"), "{path}");
+    }
+    let whole: Value = f.get("/sessions/whole").await.json();
+    assert_eq!(whole["total"], 1);
+    let missing = f.get("/sessions/does-not-exist").await;
+    for session in ["mixed", "undone"] {
+        let hidden = f.get(&format!("/sessions/{session}")).await;
+        assert_eq!(hidden.status_code(), 404, "{session}");
+        assert_eq!(hidden.text(), missing.text());
+    }
+
+    // It moves while the list is cached: its text is gone from the next answer.
+    f.store("whole", Some(PRIVATE), "state", "moved").await;
+    let after: Value = f.get("/search?q=a+rocket").await.json();
+    assert_eq!(after["results"], json!([]));
+    assert_eq!(f.get("/sessions/whole").await.status_code(), 404);
+
+    // With both projects granted there is nothing to hide, also when asking
+    // for one of them.
+    f.configure(|s| s["credentials"][0]["projects"] = json!(["app", "private"]));
+    let both: Value = f.get("/sessions/mixed").await.json();
+    assert_eq!(both["total"], 2);
+    let one: Value = f.get("/search?q=a+rocket&project=private").await.json();
+    assert_eq!(one["results"][0]["record"]["text"], "rocket elsewhere");
+}
+
+#[tokio::test]
+async fn prompts_are_not_shown_word_for_word() {
+    let f = Fixture::new().await;
+    f.store("s1", Some(APP), "goal_phase", "rocket").await;
+    for session in ["s1", "prompts-only"] {
+        f.store(
+            session,
+            Some(APP),
+            "initial_prompt_window",
+            "rocket VERBATIM",
+        )
         .await;
-    let detail: Value = f.get("/sessions/mixed").await.json();
-    assert_eq!(detail["total"], 1);
-    // Not even that there is more.
-    let shape: Vec<&String> = detail.as_object().unwrap().keys().collect();
-    assert_eq!(
-        shape,
-        ["next_offset", "offset", "records", "session_id", "total"]
-    );
-    assert_eq!(detail["records"][0]["text"], "open part");
+    }
+    f.index().await;
+    for path in [
+        "/sessions",
+        "/sessions/s1",
+        "/sessions/s1?kind=initial_prompt_window",
+        "/sessions/find?q=a+rocket",
+        "/search?q=a+rocket",
+        "/search?q=a+rocket&kind=initial_prompt_window",
+    ] {
+        let response = f.get(path).await;
+        assert_eq!(response.status_code(), 200, "{path}");
+        assert!(!response.text().contains("VERBATIM"), "{path}");
+        assert!(!response.text().contains("prompts-only"), "{path}");
+    }
     let listed: Value = f.get("/sessions").await.json();
     assert_eq!(listed["sessions"][0]["records"], 1);
-    assert_eq!(listed["sessions"][0]["title"], "open part");
+    assert_eq!(f.get("/sessions/prompts-only").await.status_code(), 404);
 }
 
 #[tokio::test]
@@ -675,6 +747,13 @@ async fn credentials_inside_memories_are_hidden() {
         "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSECRET\n-----END PGP PRIVATE KEY BLOCK-----",
         "postgres://user:p@SECRET/word@host/db",
         "SECRET_DB_URL=postgresql+asyncpg://admin:SECRET7@10.0.0.5/db",
+        "password: SECRET7",
+        "the password is SECRET7",
+        "WLAN-Passwort: SECRET7",
+        "PASSWORT=SECRET7",
+        "das Kennwort lautet: SECRET7",
+        "Passwörter: 'SECRET7'",
+        "login --kennwort SECRET7 now",
     ];
     for (i, secret) in secrets.iter().enumerate() {
         let text = format!("note {i} before {secret} after");
@@ -757,6 +836,11 @@ async fn credentials_inside_memories_are_hidden() {
             assert!(!body.contains(secret), "{secret} leaked: {body}");
         }
     }
+    // Ordinary sentences about passwords survive.
+    let harmless = "reset the password, count tokens, MAX_TOKENS=4096";
+    f.store("s5", Some(APP), "state", harmless).await;
+    let plain: Value = f.get("/sessions/s5").await.json();
+    assert_eq!(plain["records"][0]["text"], harmless);
     // Metadata that is not on the list stays inside.
     assert!(!detail.contains("transcript"), "{detail}");
 }
@@ -947,15 +1031,22 @@ async fn a_transcript_that_touched_a_private_folder_stays_inside() {
         ("clean", [APP, "/v/dev/app/src"]),
         ("mixed", [PRIVATE, APP]),
     ] {
+        let title = json!({ "type": "ai-title", "aiTitle": "Rocket work", "sessionId": "s1" });
         let transcript = folders
             .map(|cwd| event(cwd, "please change the rocket"))
-            .join("\n");
+            .join("\n")
+            + "\n"
+            + &title.to_string();
         let (events, _) = parse_session_string(&transcript);
         let records = extract_memories(&events, session, APP);
-        assert!(!records.is_empty());
         sink.store_batch(&records).await.unwrap();
+        assert_eq!(f.services.session_index.list_active(session).await.len(), 2);
     }
-    assert_eq!(f.get("/sessions/clean").await.status_code(), 200);
+    // The title, but not the prompts it was made from.
+    let clean = f.get("/sessions/clean").await;
+    assert_eq!(clean.json::<Value>()["total"], 1);
+    assert!(clean.text().contains("Rocket work"));
+    assert!(!clean.text().contains("please change"));
     assert_eq!(f.get("/sessions/mixed").await.status_code(), 404);
     let listed: Value = f.get("/sessions").await.json();
     assert_eq!(listed["total"], 1);
